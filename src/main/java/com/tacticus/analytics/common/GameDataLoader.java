@@ -32,7 +32,20 @@ import java.util.stream.Stream;
 
 public final class GameDataLoader {
 
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
     private GameDataLoader() {
+    }
+
+    public record StaticGameCatalog(
+            Map<String, HeroProfile> baseHeroesById,
+            Map<String, List<FactionHeroRef>> factionHeroes,
+            Map<String, List<TraitHeroRef>> traitHeroes,
+            Map<String, TraitMetadata> traitLookup,
+            Map<String, AbilityDisplayMetadata> abilityDisplayLookup,
+            Map<String, ItemDefinition> itemsCatalog,
+            Map<String, AbilityData> abilitiesCatalog,
+            Path abilitiesDir) {
     }
 
     public record LoadedGameData(
@@ -46,25 +59,23 @@ public final class GameDataLoader {
             int matchedPlayerUnits) {
     }
 
-    public static LoadedGameData loadAll(DataPaths paths) throws IOException {
-        ObjectMapper mapper = new ObjectMapper();
-
-        Map<String, List<FactionHeroRef>> factionHeroes = mapper.readValue(
+    public static StaticGameCatalog loadStaticCatalog(DataPaths paths) throws IOException {
+        Map<String, List<FactionHeroRef>> factionHeroes = MAPPER.readValue(
                 paths.xrefDir().resolve("faction_heroes.json").toFile(),
                 new TypeReference<>() {
                 });
 
-        Map<String, HeroAbilitiesEntry> heroAbilities = mapper.readValue(
+        Map<String, HeroAbilitiesEntry> heroAbilities = MAPPER.readValue(
                 paths.xrefDir().resolve("hero_abilities.json").toFile(),
                 new TypeReference<>() {
                 });
 
-        Map<String, TraitMetadata> rawTraits = mapper.readValue(
+        Map<String, TraitMetadata> rawTraits = MAPPER.readValue(
                 paths.xrefDir().resolve("trait_display_metadata.generated.json").toFile(),
                 new TypeReference<>() {
                 });
 
-        Map<String, List<TraitHeroRef>> traitHeroes = mapper.readValue(
+        Map<String, List<TraitHeroRef>> traitHeroes = MAPPER.readValue(
                 paths.xrefDir().resolve("trait_heroes.json").toFile(),
                 new TypeReference<>() {
                 });
@@ -72,7 +83,7 @@ public final class GameDataLoader {
         Map<String, AbilityDisplayMetadata> abilityDisplayLookup = new HashMap<>();
         File abilityMetaFile = paths.xrefDir().resolve("ability_display_metadata.generated.json").toFile();
         if (abilityMetaFile.exists()) {
-            Map<String, AbilityDisplayMetadata> rawAbilityMeta = mapper.readValue(
+            Map<String, AbilityDisplayMetadata> rawAbilityMeta = MAPPER.readValue(
                     abilityMetaFile,
                     new TypeReference<>() {
                     });
@@ -91,18 +102,18 @@ public final class GameDataLoader {
         final Map<String, ItemDefinition> itemsCatalog;
         if (itemsFile.exists()) {
             System.out.println("Loading items catalog from items.json...");
-            itemsCatalog = mapper.readValue(itemsFile, new TypeReference<>() {
+            itemsCatalog = MAPPER.readValue(itemsFile, new TypeReference<>() {
             });
         } else {
             itemsCatalog = Map.of();
         }
 
-        Map<String, HeroProfile> heroesById = new TreeMap<>();
+        Map<String, HeroProfile> baseHeroesById = new TreeMap<>();
 
         factionHeroes.forEach((factionKey, list) -> {
             String readableFaction = GameTextFormatter.formatFactionName(factionKey);
             for (FactionHeroRef ref : list) {
-                HeroProfile profile = heroesById.computeIfAbsent(ref.id(), k -> new HeroProfile());
+                HeroProfile profile = baseHeroesById.computeIfAbsent(ref.id(), k -> new HeroProfile());
                 profile.id = ref.id();
                 profile.name = ref.name();
                 profile.faction = readableFaction;
@@ -111,7 +122,7 @@ public final class GameDataLoader {
         });
 
         heroAbilities.forEach((heroId, abEntry) -> {
-            HeroProfile profile = heroesById.computeIfAbsent(heroId, k -> new HeroProfile());
+            HeroProfile profile = baseHeroesById.computeIfAbsent(heroId, k -> new HeroProfile());
             profile.id = heroId;
             if (profile.name == null) {
                 profile.name = abEntry.name();
@@ -124,7 +135,7 @@ public final class GameDataLoader {
                     traitKey.toLowerCase(),
                     new TraitMetadata(traitKey, traitKey, "", List.of()));
             for (TraitHeroRef ref : list) {
-                HeroProfile profile = heroesById.get(ref.id());
+                HeroProfile profile = baseHeroesById.get(ref.id());
                 if (profile != null) {
                     profile.traits.add(meta);
                 }
@@ -136,9 +147,9 @@ public final class GameDataLoader {
             try (Stream<Path> fileStream = Files.list(paths.heroesDir())) {
                 List<Path> jsonFiles = fileStream.filter(p -> p.toString().endsWith(".json")).toList();
                 for (Path heroFile : jsonFiles) {
-                    DetailedHeroFile dHero = mapper.readValue(heroFile.toFile(), DetailedHeroFile.class);
+                    DetailedHeroFile dHero = MAPPER.readValue(heroFile.toFile(), DetailedHeroFile.class);
                     if (dHero != null && dHero.id() != null) {
-                        HeroProfile profile = heroesById.get(dHero.id());
+                        HeroProfile profile = baseHeroesById.get(dHero.id());
                         if (profile != null) {
                             profile.details = dHero;
                         }
@@ -147,47 +158,92 @@ public final class GameDataLoader {
             }
         }
 
-        PlayerDetails playerDetails = null;
-        int matchedPlayerUnits = 0;
-        File playerFile = paths.dataDir().resolve("my_player_data.json").toFile();
-        if (playerFile.exists()) {
-            System.out.println("Loading personal player data from my_player_data.json...");
-            PlayerApiResponse playerResponse = mapper.readValue(playerFile, PlayerApiResponse.class);
-            if (playerResponse != null && playerResponse.player() != null) {
-                playerDetails = playerResponse.player().details();
-                List<PlayerUnit> pUnits = playerResponse.player().units();
-                if (pUnits != null) {
-                    for (PlayerUnit pu : pUnits) {
-                        HeroProfile matched = ProgressionHelper.findMatchingHeroProfile(pu, heroesById.values());
-                        if (matched != null) {
-                            matched.playerUnit = pu;
-                            matchedPlayerUnits++;
-                        } else {
-                            System.out.println(
-                                    "Warning: Could not match player unit '" + pu.name() + "' (ID: " + pu.id() + ")");
-                        }
-                    }
-                }
-            }
-            System.out.println("Matched " + matchedPlayerUnits + " unlocked player units!");
-        }
-
         Path abilitiesDir = resolveAbilitiesDir(paths);
-        Map<String, AbilityData> abilitiesCatalog = loadAbilitiesCatalog(abilitiesDir, mapper);
-        Map<String, AbilityData> abilityFileCache = new HashMap<>();
-        for (HeroProfile profile : heroesById.values()) {
-            profile.abilities = enrichAbilities(profile, abilitiesCatalog, abilitiesDir, mapper, abilityFileCache);
-        }
+        Map<String, AbilityData> abilitiesCatalog = loadAbilitiesCatalog(abilitiesDir, MAPPER);
 
-        return new LoadedGameData(
-                heroesById,
+        return new StaticGameCatalog(
+                baseHeroesById,
                 factionHeroes,
                 traitHeroes,
                 traitLookup,
                 abilityDisplayLookup,
                 itemsCatalog,
+                abilitiesCatalog,
+                abilitiesDir);
+    }
+
+    public static LoadedGameData bindPlayerData(StaticGameCatalog catalog, PlayerApiResponse playerResponse) {
+        Map<String, HeroProfile> heroesById = new TreeMap<>();
+        for (Map.Entry<String, HeroProfile> entry : catalog.baseHeroesById().entrySet()) {
+            heroesById.put(entry.getKey(), copyHeroProfile(entry.getValue()));
+        }
+
+        PlayerDetails playerDetails = null;
+        int matchedPlayerUnits = 0;
+        if (playerResponse != null && playerResponse.player() != null) {
+            playerDetails = playerResponse.player().details();
+            List<PlayerUnit> pUnits = playerResponse.player().units();
+            if (pUnits != null) {
+                for (PlayerUnit pu : pUnits) {
+                    HeroProfile matched = ProgressionHelper.findMatchingHeroProfile(pu, heroesById.values());
+                    if (matched != null) {
+                        matched.playerUnit = pu;
+                        matchedPlayerUnits++;
+                    } else {
+                        System.out.println(
+                                "Warning: Could not match player unit '" + pu.name() + "' (ID: " + pu.id() + ")");
+                    }
+                }
+            }
+        }
+
+        Map<String, AbilityData> abilityFileCache = new HashMap<>();
+        for (HeroProfile profile : heroesById.values()) {
+            profile.abilities = enrichAbilities(
+                    profile,
+                    catalog.abilitiesCatalog(),
+                    catalog.abilitiesDir(),
+                    MAPPER,
+                    abilityFileCache);
+        }
+
+        return new LoadedGameData(
+                heroesById,
+                catalog.factionHeroes(),
+                catalog.traitHeroes(),
+                catalog.traitLookup(),
+                catalog.abilityDisplayLookup(),
+                catalog.itemsCatalog(),
                 playerDetails,
                 matchedPlayerUnits);
+    }
+
+    public static LoadedGameData loadAll(DataPaths paths) throws IOException {
+        StaticGameCatalog catalog = loadStaticCatalog(paths);
+        PlayerApiResponse playerResponse = null;
+        File playerFile = paths.dataDir().resolve("my_player_data.json").toFile();
+        if (playerFile.exists()) {
+            System.out.println("Loading personal player data from my_player_data.json...");
+            playerResponse = MAPPER.readValue(playerFile, PlayerApiResponse.class);
+        }
+        LoadedGameData loaded = bindPlayerData(catalog, playerResponse);
+        if (playerFile.exists()) {
+            System.out.println("Matched " + loaded.matchedPlayerUnits() + " unlocked player units!");
+        }
+        return loaded;
+    }
+
+    private static HeroProfile copyHeroProfile(HeroProfile source) {
+        HeroProfile copy = new HeroProfile();
+        copy.id = source.id;
+        copy.name = source.name;
+        copy.faction = source.faction;
+        copy.rarity = source.rarity;
+        copy.traits = new ArrayList<>(source.traits);
+        copy.abilities = source.abilities;
+        copy.details = source.details;
+        copy.playerUnit = null;
+        return copy;
     }
 
     private static Path resolveAbilitiesDir(DataPaths paths) {

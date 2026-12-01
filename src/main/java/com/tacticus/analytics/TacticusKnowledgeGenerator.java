@@ -43,16 +43,22 @@ public class TacticusKnowledgeGenerator {
             }
         }
 
-        final boolean unlockedOnly = parsedUnlockedOnly;
-
         DataPaths paths = DataPaths.resolve();
         System.out.println("Starting Tacticus Knowledge Base generation...");
         System.out.println(
-                "Filter mode: " + (unlockedOnly ? "UNLOCKED characters only (--unlocked-only)" : "ALL characters"));
+                "Filter mode: "
+                        + (parsedUnlockedOnly ? "UNLOCKED characters only (--unlocked-only)" : "ALL characters"));
         System.out.println("Data directory: " + paths.dataDir().toAbsolutePath());
 
         LoadedGameData data = GameDataLoader.loadAll(paths);
+        String markdown = generateMarkdown(data, parsedUnlockedOnly);
 
+        Path outputPath = Path.of(outputFileName);
+        Files.writeString(outputPath, markdown);
+        System.out.println("Success! Knowledge base generated at: " + outputPath.toAbsolutePath());
+    }
+
+    public static String generateMarkdown(LoadedGameData data, boolean unlockedOnly) {
         List<HeroProfile> heroesToExport = data.heroesById().values().stream()
                 .filter(h -> !unlockedOnly || h.playerUnit != null)
                 .toList();
@@ -113,7 +119,6 @@ public class TacticusKnowledgeGenerator {
             md.append("\n");
         }
 
-        // SECTION 1: Characters
         md.append("---\n## SECTION 1: Characters\n\n");
         if (charactersToExport.isEmpty()) {
             md.append("_None._\n\n---\n\n");
@@ -123,7 +128,6 @@ public class TacticusKnowledgeGenerator {
             }
         }
 
-        // SECTION 2: Machines of War
         md.append("## SECTION 2: Machines of War\n\n");
         if (machinesOfWarToExport.isEmpty()) {
             md.append("_None._\n\n---\n\n");
@@ -133,7 +137,6 @@ public class TacticusKnowledgeGenerator {
             }
         }
 
-        // SECTION 3: Traits Reference
         md.append("## SECTION 3: Traits Reference and Descriptions\n\n");
         for (Map.Entry<String, List<TraitHeroRef>> entry : data.traitHeroes().entrySet()) {
             String traitKey = entry.getKey();
@@ -155,7 +158,6 @@ public class TacticusKnowledgeGenerator {
             md.append("- **Characters with this trait:** ").append(String.join(", ", names)).append("\n\n");
         }
 
-        // SECTION 4: Factions Summary
         md.append("---\n## SECTION 4: Factions Roster\n\n");
         for (Map.Entry<String, List<FactionHeroRef>> entry : data.factionHeroes().entrySet()) {
             String factionKey = entry.getKey();
@@ -171,11 +173,7 @@ public class TacticusKnowledgeGenerator {
         }
         md.append("\n");
 
-        Path outputPath = Path.of(outputFileName);
-        Files.writeString(outputPath, md.toString());
-        System.out.println("Success! Knowledge base generated at: " + outputPath.toAbsolutePath());
-        System.out.println("Total characters exported: " + charactersToExport.size());
-        System.out.println("Total Machines of War exported: " + machinesOfWarToExport.size());
+        return md.toString();
     }
 
     private static boolean isMachineOfWar(HeroProfile hero) {

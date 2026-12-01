@@ -95,13 +95,19 @@ public class TacticusBossKnowledgeGenerator {
         }
 
         DataPaths paths = DataPaths.resolve();
+        String markdown = generateMarkdown(paths);
+        Path outputPath = Path.of(outputFileName);
+        Files.writeString(outputPath, markdown);
+        System.out.println("Success! Boss Knowledge Base generated at: " + outputPath.toAbsolutePath());
+    }
+
+    public static String generateMarkdown(DataPaths paths) throws IOException {
         Path bossesDir = paths.guildRaidDir().resolve("bosses");
         System.out.println("Starting Tacticus Guild Raid Bosses Knowledge Base generation...");
         System.out.println("Reading boss files from: " + bossesDir.toAbsolutePath());
 
         ObjectMapper mapper = new ObjectMapper();
 
-        // 1. Load Trait metadata
         Map<String, TraitMetadata> rawTraits = mapper.readValue(
                 paths.xrefDir().resolve("trait_display_metadata.generated.json").toFile(),
                 new TypeReference<>() {
@@ -114,7 +120,6 @@ public class TacticusBossKnowledgeGenerator {
             }
         }
 
-        // 2. Load Ability Display metadata
         Map<String, AbilityDisplayMetadata> abilityDisplayLookup = new HashMap<>();
         File abilityMetaFile = paths.xrefDir().resolve("ability_display_metadata.generated.json").toFile();
         if (abilityMetaFile.exists()) {
@@ -126,8 +131,6 @@ public class TacticusBossKnowledgeGenerator {
             }
         }
 
-        // 3. Load Boss Abilities from xref/boss_abilities.generated.json &
-        // data/abilities/*.json
         Map<String, AbilityData> abilitiesLookup = new HashMap<>();
         File bossAbilitiesFile = paths.xrefDir().resolve("boss_abilities.generated.json").toFile();
         if (bossAbilitiesFile.exists()) {
@@ -148,12 +151,14 @@ public class TacticusBossKnowledgeGenerator {
             }
         }
 
-        Path abilitiesDir = paths.dataDir().resolve("abilities");
+        Path abilitiesDir = paths.dataDir().resolve("game-data").resolve("abilities");
+        if (!Files.isDirectory(abilitiesDir)) {
+            abilitiesDir = paths.dataDir().resolve("abilities");
+        }
         loadDetailedAbilitiesIfPresent(abilitiesDir.resolve("active.json").toFile(), mapper, abilitiesLookup);
         loadDetailedAbilitiesIfPresent(abilitiesDir.resolve("passive.json").toFile(), mapper, abilitiesLookup);
         loadDetailedAbilitiesIfPresent(abilitiesDir.resolve("other.json").toFile(), mapper, abilitiesLookup);
 
-        // 4. Load Boss Debuffs
         Map<String, BossDebuffEntry> bossDebuffs = new LinkedHashMap<>();
         File debuffsFile = paths.dataDir().resolve("boss_debuffs.json").toFile();
         if (!debuffsFile.exists()) {
@@ -172,7 +177,6 @@ public class TacticusBossKnowledgeGenerator {
             }
         }
 
-        // 5. Load all Boss/MiniBoss/NPC files from data/guild-raid/bosses/*.json
         List<BossUnitFile> allUnits = new ArrayList<>();
         Map<String, BossUnitFile> unitsById = new HashMap<>();
 
@@ -213,39 +217,34 @@ public class TacticusBossKnowledgeGenerator {
         miniBosses.sort(bossComparator);
         minionsAndObjects.sort(bossComparator);
 
-        // 6. Generate Markdown
         StringBuilder md = new StringBuilder();
         md.append("# Warhammer 40,000: Tacticus — Guild Raid Bosses Knowledge Base\n\n");
         md.append(
                 "This document contains structured information about all Guild Raid Main Bosses, Side Bosses (Primes), Minions, stats scaling by rarity, weapons, traits, abilities, and Prime debuffs for building optimal Guild Raid team compositions.\n\n");
 
-        // SECTION 1: Main Guild Raid Bosses
         md.append("---\n## SECTION 1: Main Guild Raid Bosses\n\n");
         for (BossUnitFile boss : mainBosses) {
             appendBossProfile(md, boss, "Main Boss", unitsById, traitLookup, abilitiesLookup, abilityDisplayLookup,
                     bossDebuffs);
         }
 
-        // SECTION 2: Side Bosses (Primes / Mini-Bosses)
         md.append("---\n## SECTION 2: Side Bosses (Primes / Mini-Bosses)\n\n");
         for (BossUnitFile prime : miniBosses) {
             appendBossProfile(md, prime, "Side Boss (Prime)", unitsById, traitLookup, abilitiesLookup,
                     abilityDisplayLookup, Map.of());
         }
 
-        // SECTION 3: Minions, Summons, and Battlefield Objects
         md.append("---\n## SECTION 3: Boss Minions, Summons, and Battlefield Objects\n\n");
         for (BossUnitFile minion : minionsAndObjects) {
             appendBossProfile(md, minion, "Raid Minion / Object", unitsById, traitLookup, abilitiesLookup,
                     abilityDisplayLookup, Map.of());
         }
 
-        Path outputPath = Path.of(outputFileName);
-        Files.writeString(outputPath, md.toString());
-        System.out.println("Success! Boss Knowledge Base generated at: " + outputPath.toAbsolutePath());
         System.out.println("Exported: " + mainBosses.size() + " Main Bosses, "
                 + miniBosses.size() + " Side Bosses, "
                 + minionsAndObjects.size() + " Minions/Objects.");
+
+        return md.toString();
     }
 
     private static void appendBossProfile(
@@ -261,7 +260,6 @@ public class TacticusBossKnowledgeGenerator {
         md.append("## ").append(roleLabel).append(": ").append(displayName).append("\n");
         md.append("- **Faction:** ").append(GameTextFormatter.formatFactionName(unit.factionId())).append("\n");
 
-        // Linked Primes (for Main Bosses)
         List<String> primes = new ArrayList<>();
         if (unit.prime1Name() != null && !unit.prime1Name().isBlank()) {
             BossUnitFile p1 = unitsById.get(unit.prime1Name());

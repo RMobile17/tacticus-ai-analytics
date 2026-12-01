@@ -2,6 +2,8 @@
 api_key.txt
 data/api_key.txt
 **/api_key.txt
+bot.properties
+data/bot_emails.properties
 
 # Personal account data (downloaded via Tacticus API)
 data/my_player_data.json
