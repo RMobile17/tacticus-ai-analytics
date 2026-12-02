@@ -1,11 +1,10 @@
 package com.tacticus.analytics;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
-import com.fasterxml.jackson.annotation.JsonProperty;
-import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tacticus.analytics.common.DataPaths;
+import com.tacticus.analytics.common.GameDataLoader;
 import com.tacticus.analytics.common.GameTextFormatter;
 import com.tacticus.analytics.model.GameModels.AbilityData;
 import com.tacticus.analytics.model.GameModels.AbilityDisplayMetadata;
@@ -69,14 +68,6 @@ public class TacticusBossKnowledgeGenerator {
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
-    public record BossAbilityMeta(
-            String name,
-            String description,
-            String kind,
-            @JsonProperty("source_bosses") List<String> sourceBosses) {
-    }
-
-    @JsonIgnoreProperties(ignoreUnknown = true)
     public record BossDebuffEntry(
             Integer amount,
             String description,
@@ -108,42 +99,18 @@ public class TacticusBossKnowledgeGenerator {
 
         ObjectMapper mapper = new ObjectMapper();
 
-        Map<String, TraitMetadata> rawTraits = mapper.readValue(
-                paths.xrefDir().resolve("trait_display_metadata.generated.json").toFile(),
-                new TypeReference<>() {
-                });
-        Map<String, TraitMetadata> traitLookup = new HashMap<>();
-        for (Map.Entry<String, TraitMetadata> entry : rawTraits.entrySet()) {
-            traitLookup.put(entry.getKey().toLowerCase(), entry.getValue());
-            if (entry.getValue().id() != null) {
-                traitLookup.put(entry.getValue().id().toLowerCase(), entry.getValue());
-            }
-        }
-
-        Map<String, AbilityDisplayMetadata> abilityDisplayLookup = new HashMap<>();
-        File abilityMetaFile = paths.xrefDir().resolve("ability_display_metadata.generated.json").toFile();
-        if (abilityMetaFile.exists()) {
-            Map<String, AbilityDisplayMetadata> rawAbilityMeta = mapper.readValue(
-                    abilityMetaFile, new TypeReference<>() {
-                    });
-            for (Map.Entry<String, AbilityDisplayMetadata> entry : rawAbilityMeta.entrySet()) {
-                abilityDisplayLookup.put(entry.getKey().toLowerCase(), entry.getValue());
-            }
-        }
+        Map<String, TraitMetadata> traitLookup = GameDataLoader.loadTraitLookup(paths);
+        Map<String, AbilityDisplayMetadata> abilityDisplayLookup = GameDataLoader.loadAbilityDisplayLookup(paths);
 
         Map<String, AbilityData> abilitiesLookup = new HashMap<>();
-        File bossAbilitiesFile = paths.xrefDir().resolve("boss_abilities.generated.json").toFile();
-        if (bossAbilitiesFile.exists()) {
-            Map<String, BossAbilityMeta> rawBossAbilities = mapper.readValue(
-                    bossAbilitiesFile, new TypeReference<>() {
-                    });
-            for (Map.Entry<String, BossAbilityMeta> entry : rawBossAbilities.entrySet()) {
-                BossAbilityMeta bam = entry.getValue();
+        for (Map.Entry<String, AbilityDisplayMetadata> entry : abilityDisplayLookup.entrySet()) {
+            AbilityDisplayMetadata meta = entry.getValue();
+            if (meta != null && meta.description() != null && !meta.description().isBlank()) {
                 AbilityData ad = new AbilityData(
-                        bam.name(),
-                        entry.getKey(),
+                        meta.displayName(),
+                        meta.gameId() != null ? meta.gameId() : entry.getKey(),
                         null,
-                        bam.description(),
+                        meta.description(),
                         Map.of(),
                         Map.of(),
                         List.of());
@@ -151,16 +118,13 @@ public class TacticusBossKnowledgeGenerator {
             }
         }
 
-        Path abilitiesDir = paths.dataDir().resolve("game-data").resolve("abilities");
-        if (!Files.isDirectory(abilitiesDir)) {
-            abilitiesDir = paths.dataDir().resolve("abilities");
-        }
+        Path abilitiesDir = paths.abilitiesDir();
         loadDetailedAbilitiesIfPresent(abilitiesDir.resolve("active.json").toFile(), mapper, abilitiesLookup);
         loadDetailedAbilitiesIfPresent(abilitiesDir.resolve("passive.json").toFile(), mapper, abilitiesLookup);
         loadDetailedAbilitiesIfPresent(abilitiesDir.resolve("other.json").toFile(), mapper, abilitiesLookup);
 
         Map<String, BossDebuffEntry> bossDebuffs = new LinkedHashMap<>();
-        File debuffsFile = paths.dataDir().resolve("boss_debuffs.json").toFile();
+        File debuffsFile = paths.resolveDataFile("boss_debuffs.json").toFile();
         if (!debuffsFile.exists()) {
             debuffsFile = paths.guildRaidDir().resolve("boss_debuffs.json").toFile();
         }

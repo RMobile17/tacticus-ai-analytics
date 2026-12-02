@@ -1,0 +1,1 @@
+ssh root@192.168.178.26 "tail -n 50 /opt/tacticus-bot/data/activity.log"

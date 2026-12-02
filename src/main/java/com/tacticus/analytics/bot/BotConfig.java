@@ -12,6 +12,7 @@ import java.util.Set;
 public record BotConfig(
         String botToken,
         Set<Long> allowedChatIds,
+        Set<Long> adminChatIds,
         String smtpHost,
         int smtpPort,
         String smtpUsername,
@@ -37,6 +38,11 @@ public record BotConfig(
                 "telegram.bot.token / TELEGRAM_BOT_TOKEN");
         Set<Long> allowedChatIds = parseChatIds(
                 resolve(props, "telegram.allowed.chat.ids", "ALLOWED_CHAT_IDS"));
+        Set<Long> adminChatIds = parseChatIds(
+                resolve(props, "telegram.admin.chat.ids", "ADMIN_CHAT_IDS"));
+        if (adminChatIds.isEmpty() && !allowedChatIds.isEmpty()) {
+            adminChatIds = new HashSet<>(allowedChatIds);
+        }
 
         String smtpHost = require(resolve(props, "smtp.host", "SMTP_HOST"), "smtp.host / SMTP_HOST");
         int smtpPort = parseInt(resolve(props, "smtp.port", "SMTP_PORT"), 587);
@@ -57,6 +63,7 @@ public record BotConfig(
         return new BotConfig(
                 botToken,
                 Collections.unmodifiableSet(allowedChatIds),
+                Collections.unmodifiableSet(adminChatIds),
                 smtpHost,
                 smtpPort,
                 smtpUsername != null ? smtpUsername : "",
@@ -71,6 +78,10 @@ public record BotConfig(
 
     public boolean isChatAllowed(long chatId) {
         return allowedChatIds.isEmpty() || allowedChatIds.contains(chatId);
+    }
+
+    public boolean isAdmin(long chatId) {
+        return adminChatIds.contains(chatId);
     }
 
     private static String resolve(Properties props, String propKey, String envKey) {

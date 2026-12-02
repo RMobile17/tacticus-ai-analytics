@@ -1,5 +1,6 @@
 telegram.bot.token=123456789:YOUR_TELEGRAM_BOT_TOKEN
 telegram.allowed.chat.ids=
+telegram.admin.chat.ids=
 
 smtp.host=smtp.gmail.com
 smtp.port=587

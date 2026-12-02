@@ -19,6 +19,7 @@ import org.telegram.telegrambots.meta.api.methods.updatingmessages.EditMessageTe
 import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
 import org.telegram.telegrambots.meta.api.objects.InputFile;
 import org.telegram.telegrambots.meta.api.objects.Update;
+import org.telegram.telegrambots.meta.api.objects.User;
 import org.telegram.telegrambots.meta.api.objects.message.MaybeInaccessibleMessage;
 import org.telegram.telegrambots.meta.api.objects.message.Message;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
@@ -29,6 +30,8 @@ import org.telegram.telegrambots.meta.generics.TelegramClient;
 
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -45,6 +48,7 @@ public class TacticusBotHandler implements LongPollingSingleThreadUpdateConsumer
     private final String cachedBossesMarkdown;
     private final EmailSenderService emailSender;
     private final SessionStore sessionStore;
+    private final ActivityLogger activityLogger;
     private final ExecutorService workers;
 
     public TacticusBotHandler(
@@ -53,13 +57,15 @@ public class TacticusBotHandler implements LongPollingSingleThreadUpdateConsumer
             StaticGameCatalog staticCatalog,
             String cachedBossesMarkdown,
             EmailSenderService emailSender,
-            SessionStore sessionStore) {
+            SessionStore sessionStore,
+            ActivityLogger activityLogger) {
         this.telegramClient = telegramClient;
         this.config = config;
         this.staticCatalog = staticCatalog;
         this.cachedBossesMarkdown = cachedBossesMarkdown;
         this.emailSender = emailSender;
         this.sessionStore = sessionStore;
+        this.activityLogger = activityLogger;
         this.workers = Executors.newFixedThreadPool(config.workerThreads());
     }
 
@@ -72,57 +78,87 @@ public class TacticusBotHandler implements LongPollingSingleThreadUpdateConsumer
         }
     }
 
+    private String resolveLanguage(long chatId, User from) {
+        String saved = sessionStore.getSavedLanguage(chatId);
+        if (saved != null && !saved.isBlank()) {
+            return BotMessages.normalizeLang(saved);
+        }
+        String detected = BotMessages.normalizeLang(from != null ? from.getLanguageCode() : null);
+        sessionStore.saveLanguage(chatId, detected);
+        return detected;
+    }
+
     private void handleTextMessage(Message message) {
         long chatId = message.getChatId();
+        User from = message.getFrom();
+        String lang = resolveLanguage(chatId, from);
+        String text = message.getText().trim();
+
         if (!config.isChatAllowed(chatId)) {
-            sendText(chatId, "Доступ к этому боту ограничен.");
+            activityLogger.logUser(chatId, from, "ACCESS_DENIED", "text=" + sanitizeForLog(text));
+            sendText(chatId, BotMessages.get(lang, "access.denied"));
             return;
         }
 
-        String text = message.getText().trim();
         int messageId = message.getMessageId();
 
         if (text.equalsIgnoreCase("/start")) {
+            activityLogger.logUser(chatId, from, "CMD_START", "lang=" + lang);
             UserSession session = sessionStore.getOrCreate(chatId);
             session.clearSensitive();
             session.setState(State.WAIT_KEY);
-            sendText(chatId,
-                    "Привет! Я собираю базу знаний Warhammer 40,000: Tacticus для Google NotebookLM и отправляю её на Email.\n\n"
-                            + "Шаг 1/3: отправь свой Tacticus API-ключ (scope: Player).\n"
-                            + "Сообщение с ключом будет сразу удалено из чата, а сам ключ не сохраняется на диск.\n\n"
-                            + "Быстрый запуск одной строкой:\n"
-                            + "/generate <api_key> <email> [--unlocked-only|--all] [--with-bosses] [--format=md|txt] [--send-chat]\n\n"
-                            + "Для отмены используй /cancel, справка — /help.");
+            sendTextWithKeyboard(
+                    chatId,
+                    BotMessages.get(lang, "start.welcome"),
+                    buildLanguageKeyboard(lang, "start_lang:"));
             return;
         }
 
         if (text.equalsIgnoreCase("/help")) {
-            sendText(chatId,
-                    "Режимы работы:\n\n"
-                            + "1) Пошаговый мастер — команда /start\n"
-                            + "2) Быстрая генерация одной строкой:\n"
-                            + "/generate <api_key> <email> [параметры]\n\n"
-                            + "Доступные параметры:\n"
-                            + "--unlocked-only  только открытые юниты (по умолчанию)\n"
-                            + "--all            все персонажи и Машины Войны\n"
-                            + "--with-bosses    добавить файл рейдовых боссов (tacticus_bosses_kb)\n"
-                            + "--no-bosses      без файла боссов (по умолчанию)\n"
-                            + "--format=md      расширение .md (по умолчанию)\n"
-                            + "--format=txt     расширение .txt\n"
-                            + "--send-chat      продублировать файлы прямо в чат Telegram\n\n"
-                            + "Команда /cancel очищает текущую сессию и удаляет ключ из памяти.");
+            activityLogger.logUser(chatId, from, "CMD_HELP", "");
+            sendText(chatId, BotMessages.get(lang, "help.text"));
+            return;
+        }
+
+        if (text.equalsIgnoreCase("/stats")) {
+            if (!config.isAdmin(chatId)) {
+                activityLogger.logUser(chatId, from, "STATS_DENIED", "");
+                sendText(chatId, "Команда /stats доступна только администратору. Добавь telegram.admin.chat.ids="
+                        + chatId + " в bot.properties.");
+                return;
+            }
+            activityLogger.logUser(chatId, from, "CMD_STATS", "");
+            sendText(chatId, activityLogger.buildStatsReport(15));
+            return;
+        }
+
+        if (text.toLowerCase().startsWith("/lang")) {
+            String[] parts = text.split("\\s+");
+            if (parts.length >= 2) {
+                String chosen = BotMessages.normalizeLang(parts[1]);
+                sessionStore.saveLanguage(chatId, chosen);
+                activityLogger.logUser(chatId, from, "CMD_LANG", "to=" + chosen);
+                sendText(chatId, BotMessages.get(chosen, "lang.switched"));
+            } else {
+                activityLogger.logUser(chatId, from, "CMD_LANG_MENU", "");
+                sendTextWithKeyboard(
+                        chatId,
+                        BotMessages.get(lang, "lang.choose"),
+                        buildLanguageKeyboard(lang, "set_lang:"));
+            }
             return;
         }
 
         if (text.equalsIgnoreCase("/cancel")) {
             sessionStore.clear(chatId);
-            sendText(chatId, "Сессия сброшена, ключ удалён из памяти. Для нового запуска нажми /start.");
+            activityLogger.logUser(chatId, from, "CMD_CANCEL", "");
+            sendText(chatId, BotMessages.get(lang, "cancel.done"));
             return;
         }
 
         if (text.toLowerCase().startsWith("/generate")) {
             deleteMessageQuietly(chatId, messageId);
-            handleQuickGenerate(chatId, text);
+            handleQuickGenerate(chatId, from, text, lang);
             return;
         }
 
@@ -131,24 +167,25 @@ public class TacticusBotHandler implements LongPollingSingleThreadUpdateConsumer
 
         if (state == State.WAIT_KEY) {
             deleteMessageQuietly(chatId, messageId);
-            handleApiKeyInput(chatId, session, text);
+            handleApiKeyInput(chatId, from, session, text, lang);
         } else if (state == State.WAIT_EMAIL) {
-            handleEmailInput(chatId, session, text);
+            handleEmailInput(chatId, from, session, text, lang);
         } else if (state == State.CONFIG_PARAMS) {
-            sendText(chatId, "Выбери параметры кнопками выше или нажми /cancel для отмены.");
+            sendText(chatId, BotMessages.get(lang, "config.use_buttons"));
         } else {
-            sendText(chatId, "Нажми /start, чтобы начать, или /help для списка команд.");
+            activityLogger.logUser(chatId, from, "UNKNOWN_TEXT", "text=" + sanitizeForLog(text));
+            sendText(chatId, BotMessages.get(lang, "unknown.command"));
         }
     }
 
-    private void handleApiKeyInput(long chatId, UserSession session, String apiKey) {
+    private void handleApiKeyInput(long chatId, User from, UserSession session, String apiKey, String lang) {
         if (apiKey.contains(" ") || apiKey.length() < 10) {
-            sendText(chatId,
-                    "Похоже на некорректный API-ключ. Отправь ключ одной строкой без пробелов или нажми /cancel.");
+            activityLogger.logUser(chatId, from, "KEY_INVALID", "len=" + apiKey.length());
+            sendText(chatId, BotMessages.get(lang, "key.invalid"));
             return;
         }
 
-        sendText(chatId, "Ключ получен (сообщение удалено). Проверяю доступ к Tacticus API...");
+        sendText(chatId, BotMessages.get(lang, "key.checking"));
 
         workers.submit(() -> {
             try {
@@ -160,15 +197,17 @@ public class TacticusBotHandler implements LongPollingSingleThreadUpdateConsumer
                 PlayerDetails details = playerData.player().details();
                 String playerInfo = details != null
                         ? details.name() + " (Power Level " + details.powerLevel() + ")"
-                        : "профиль подтверждён";
+                        : BotMessages.get(lang, "config.confirmed_fallback");
+
+                activityLogger.logUser(chatId, from, "KEY_VERIFIED", "player=" + playerInfo);
 
                 String savedEmail = sessionStore.getSavedEmail(chatId);
-                String prompt = "Ключ подтверждён: " + playerInfo + ".\n\nШаг 2/3: введи Email для отправки файла.";
+                String prompt = BotMessages.get(lang, "key.confirmed", playerInfo);
                 if (savedEmail != null && !savedEmail.isBlank()) {
                     InlineKeyboardMarkup markup = InlineKeyboardMarkup.builder()
                             .keyboardRow(new InlineKeyboardRow(
                                     InlineKeyboardButton.builder()
-                                            .text("Использовать " + savedEmail)
+                                            .text(BotMessages.get(lang, "key.use_saved_email", savedEmail))
                                             .callbackData("use_saved_email")
                                             .build()))
                             .build();
@@ -177,38 +216,39 @@ public class TacticusBotHandler implements LongPollingSingleThreadUpdateConsumer
                     sendText(chatId, prompt);
                 }
             } catch (ApiRequestException e) {
-                sendText(chatId,
-                        "Ошибка проверки ключа: " + e.getMessage() + "\nОтправь корректный ключ или нажми /cancel.");
+                activityLogger.logUser(chatId, from, "KEY_FAILED", "status=" + e.statusCode());
+                sendText(chatId, BotMessages.get(lang, "key.error", e.getMessage()));
             } catch (Exception e) {
-                sendText(chatId, "Не удалось связаться с Tacticus API: " + e.getMessage());
+                activityLogger.logUser(chatId, from, "KEY_FAILED", "error=" + e.getMessage());
+                sendText(chatId, BotMessages.get(lang, "key.network_error", e.getMessage()));
             }
         });
     }
 
-    private void handleEmailInput(long chatId, UserSession session, String email) {
+    private void handleEmailInput(long chatId, User from, UserSession session, String email, String lang) {
         if (!EMAIL_PATTERN.matcher(email).matches()) {
-            sendText(chatId,
-                    "Некорректный формат Email. Попробуй снова (например, name@example.com) или нажми /cancel.");
+            activityLogger.logUser(chatId, from, "EMAIL_INVALID", "");
+            sendText(chatId, BotMessages.get(lang, "email.invalid"));
             return;
         }
         session.setEmail(email);
         sessionStore.saveEmail(chatId, email);
         session.setState(State.CONFIG_PARAMS);
-        sendTextWithKeyboard(chatId, buildConfigText(session), buildConfigKeyboard(session));
+        activityLogger.logUser(chatId, from, "EMAIL_SET", "email=" + email);
+        sendTextWithKeyboard(chatId, buildConfigText(session, lang), buildConfigKeyboard(session, lang));
     }
 
-    private void handleQuickGenerate(long chatId, String commandText) {
+    private void handleQuickGenerate(long chatId, User from, String commandText, String lang) {
         String[] tokens = commandText.trim().split("\\s+");
         if (tokens.length < 3) {
-            sendText(chatId,
-                    "Формат команды:\n/generate <api_key> <email> [--unlocked-only|--all] [--with-bosses] [--format=md|txt] [--send-chat]");
+            sendText(chatId, BotMessages.get(lang, "generate.usage"));
             return;
         }
 
         String apiKey = tokens[1];
         String email = tokens[2];
         if (!EMAIL_PATTERN.matcher(email).matches()) {
-            sendText(chatId, "Некорректный Email в команде: " + email);
+            sendText(chatId, BotMessages.get(lang, "generate.invalid_email", email));
             return;
         }
 
@@ -231,11 +271,11 @@ public class TacticusBotHandler implements LongPollingSingleThreadUpdateConsumer
                         if ("txt".equals(value) || "md".equals(value)) {
                             format = value;
                         } else {
-                            sendText(chatId, "Неизвестный формат: " + value + ". Доступны md или txt.");
+                            sendText(chatId, BotMessages.get(lang, "generate.invalid_format", value));
                             return;
                         }
                     } else {
-                        sendText(chatId, "Неизвестный параметр: " + tokens[i] + ". Справка: /help");
+                        sendText(chatId, BotMessages.get(lang, "generate.unknown_flag", tokens[i]));
                         return;
                     }
                 }
@@ -243,7 +283,13 @@ public class TacticusBotHandler implements LongPollingSingleThreadUpdateConsumer
         }
 
         sessionStore.saveEmail(chatId, email);
-        sendText(chatId, "Команда принята (сообщение с ключом удалено). Загружаю данные и формирую базу знаний...");
+        activityLogger.logUser(
+                chatId,
+                from,
+                "GENERATE_START",
+                "mode=quick email=" + email + " unlockedOnly=" + unlockedOnly + " bosses=" + includeBosses + " format="
+                        + format + " sendChat=" + sendToChat);
+        sendText(chatId, BotMessages.get(lang, "generate.accepted"));
 
         final boolean finalUnlockedOnly = unlockedOnly;
         final boolean finalIncludeBosses = includeBosses;
@@ -255,16 +301,20 @@ public class TacticusBotHandler implements LongPollingSingleThreadUpdateConsumer
                 PlayerApiResponse playerData = TacticusApiDownloader.fetchPlayerData(apiKey);
                 executeGenerationAndDelivery(
                         chatId,
+                        from,
                         playerData,
                         email,
                         finalUnlockedOnly,
                         finalIncludeBosses,
                         finalFormat,
-                        finalSendToChat);
+                        finalSendToChat,
+                        lang);
             } catch (ApiRequestException e) {
-                sendText(chatId, "Ошибка Tacticus API: " + e.getMessage());
+                activityLogger.logUser(chatId, from, "GENERATE_ERROR", "apiStatus=" + e.statusCode());
+                sendText(chatId, BotMessages.get(lang, "generate.api_error", e.getMessage()));
             } catch (Exception e) {
-                sendText(chatId, "Ошибка при генерации или отправке: " + e.getMessage());
+                activityLogger.logUser(chatId, from, "GENERATE_ERROR", "error=" + e.getMessage());
+                sendText(chatId, BotMessages.get(lang, "generate.error", e.getMessage()));
             }
         });
     }
@@ -278,57 +328,92 @@ public class TacticusBotHandler implements LongPollingSingleThreadUpdateConsumer
 
         long chatId = msg.getChatId();
         int messageId = msg.getMessageId();
+        User from = callbackQuery.getFrom();
+        String lang = resolveLanguage(chatId, from);
+
         if (!config.isChatAllowed(chatId)) {
-            answerCallback(callbackQuery.getId(), "Доступ ограничен");
+            activityLogger.logUser(chatId, from, "ACCESS_DENIED", "callback=" + callbackQuery.getData());
+            answerCallback(callbackQuery.getId(), BotMessages.get(lang, "cb.access_denied"));
             return;
         }
 
         String data = callbackQuery.getData();
         UserSession session = sessionStore.getOrCreate(chatId);
 
+        if (data.startsWith("start_lang:")) {
+            String chosen = BotMessages.normalizeLang(data.substring("start_lang:".length()));
+            sessionStore.saveLanguage(chatId, chosen);
+            activityLogger.logUser(chatId, from, "CMD_LANG", "to=" + chosen);
+            answerCallback(callbackQuery.getId(), BotMessages.get(chosen, "cb.updated"));
+            editMessage(
+                    chatId,
+                    messageId,
+                    BotMessages.get(chosen, "start.welcome"),
+                    buildLanguageKeyboard(chosen, "start_lang:"));
+            return;
+        }
+
+        if (data.startsWith("set_lang:")) {
+            String chosen = BotMessages.normalizeLang(data.substring("set_lang:".length()));
+            sessionStore.saveLanguage(chatId, chosen);
+            activityLogger.logUser(chatId, from, "CMD_LANG", "to=" + chosen);
+            answerCallback(callbackQuery.getId(), BotMessages.get(chosen, "cb.updated"));
+            editMessage(chatId, messageId, BotMessages.get(chosen, "lang.switched"), null);
+            return;
+        }
+
         switch (data) {
             case "use_saved_email" -> {
                 String saved = sessionStore.getSavedEmail(chatId);
                 if (saved == null || saved.isBlank() || session.getCachedPlayerData() == null) {
-                    answerCallback(callbackQuery.getId(), "Сессия истекла, нажми /start");
+                    answerCallback(callbackQuery.getId(), BotMessages.get(lang, "cb.session_expired"));
                     return;
                 }
                 session.setEmail(saved);
                 session.setState(State.CONFIG_PARAMS);
-                answerCallback(callbackQuery.getId(), "Email выбран");
-                editMessage(chatId, messageId, buildConfigText(session), buildConfigKeyboard(session));
+                activityLogger.logUser(chatId, from, "EMAIL_SET", "savedEmail=" + saved);
+                answerCallback(callbackQuery.getId(), BotMessages.get(lang, "cb.email_selected"));
+                editMessage(chatId, messageId, buildConfigText(session, lang), buildConfigKeyboard(session, lang));
             }
             case "toggle_unlocked" -> {
                 session.setUnlockedOnly(!session.isUnlockedOnly());
-                answerCallback(callbackQuery.getId(), "Обновлено");
-                editMessage(chatId, messageId, buildConfigText(session), buildConfigKeyboard(session));
+                answerCallback(callbackQuery.getId(), BotMessages.get(lang, "cb.updated"));
+                editMessage(chatId, messageId, buildConfigText(session, lang), buildConfigKeyboard(session, lang));
             }
             case "toggle_bosses" -> {
                 session.setIncludeBosses(!session.isIncludeBosses());
-                answerCallback(callbackQuery.getId(), "Обновлено");
-                editMessage(chatId, messageId, buildConfigText(session), buildConfigKeyboard(session));
+                answerCallback(callbackQuery.getId(), BotMessages.get(lang, "cb.updated"));
+                editMessage(chatId, messageId, buildConfigText(session, lang), buildConfigKeyboard(session, lang));
             }
             case "toggle_format" -> {
                 session.setFileFormat("md".equals(session.getFileFormat()) ? "txt" : "md");
-                answerCallback(callbackQuery.getId(), "Обновлено");
-                editMessage(chatId, messageId, buildConfigText(session), buildConfigKeyboard(session));
+                answerCallback(callbackQuery.getId(), BotMessages.get(lang, "cb.updated"));
+                editMessage(chatId, messageId, buildConfigText(session, lang), buildConfigKeyboard(session, lang));
             }
             case "toggle_chat" -> {
                 session.setSendToChat(!session.isSendToChat());
-                answerCallback(callbackQuery.getId(), "Обновлено");
-                editMessage(chatId, messageId, buildConfigText(session), buildConfigKeyboard(session));
+                answerCallback(callbackQuery.getId(), BotMessages.get(lang, "cb.updated"));
+                editMessage(chatId, messageId, buildConfigText(session, lang), buildConfigKeyboard(session, lang));
+            }
+            case "toggle_lang" -> {
+                String nextLang = BotMessages.LANG_EN.equals(lang) ? BotMessages.LANG_RU : BotMessages.LANG_EN;
+                sessionStore.saveLanguage(chatId, nextLang);
+                activityLogger.logUser(chatId, from, "CMD_LANG", "to=" + nextLang);
+                answerCallback(callbackQuery.getId(), BotMessages.get(nextLang, "cb.updated"));
+                editMessage(chatId, messageId, buildConfigText(session, nextLang),
+                        buildConfigKeyboard(session, nextLang));
             }
             case "cancel" -> {
                 sessionStore.clear(chatId);
-                answerCallback(callbackQuery.getId(), "Отменено");
-                editMessage(chatId, messageId,
-                        "Операция отменена, ключ удалён из памяти. Для нового запуска нажми /start.", null);
+                activityLogger.logUser(chatId, from, "CMD_CANCEL", "via=button");
+                answerCallback(callbackQuery.getId(), BotMessages.get(lang, "cb.cancelled"));
+                editMessage(chatId, messageId, BotMessages.get(lang, "cb.cancelled_msg"), null);
             }
             case "run" -> {
                 PlayerApiResponse playerData = session.getCachedPlayerData();
                 String email = session.getEmail();
                 if (playerData == null || email == null) {
-                    answerCallback(callbackQuery.getId(), "Сессия истекла, нажми /start");
+                    answerCallback(callbackQuery.getId(), BotMessages.get(lang, "cb.session_expired"));
                     return;
                 }
                 boolean unlockedOnly = session.isUnlockedOnly();
@@ -337,21 +422,30 @@ public class TacticusBotHandler implements LongPollingSingleThreadUpdateConsumer
                 boolean sendToChat = session.isSendToChat();
 
                 session.clearSensitive();
-                answerCallback(callbackQuery.getId(), "Запускаю генерацию...");
-                editMessage(chatId, messageId, "Генерирую базу знаний и отправляю на " + email + "...", null);
+                activityLogger.logUser(
+                        chatId,
+                        from,
+                        "GENERATE_START",
+                        "mode=wizard email=" + email + " unlockedOnly=" + unlockedOnly + " bosses=" + includeBosses
+                                + " format=" + format + " sendChat=" + sendToChat);
+                answerCallback(callbackQuery.getId(), BotMessages.get(lang, "cb.starting"));
+                editMessage(chatId, messageId, BotMessages.get(lang, "cb.generating_msg", email), null);
 
                 workers.submit(() -> {
                     try {
                         executeGenerationAndDelivery(
                                 chatId,
+                                from,
                                 playerData,
                                 email,
                                 unlockedOnly,
                                 includeBosses,
                                 format,
-                                sendToChat);
+                                sendToChat,
+                                lang);
                     } catch (Exception e) {
-                        sendText(chatId, "Ошибка при генерации или отправке: " + e.getMessage());
+                        activityLogger.logUser(chatId, from, "GENERATE_ERROR", "error=" + e.getMessage());
+                        sendText(chatId, BotMessages.get(lang, "generate.error", e.getMessage()));
                     }
                 });
             }
@@ -361,38 +455,48 @@ public class TacticusBotHandler implements LongPollingSingleThreadUpdateConsumer
 
     private void executeGenerationAndDelivery(
             long chatId,
+            User from,
             PlayerApiResponse playerData,
             String email,
             boolean unlockedOnly,
             boolean includeBosses,
             String format,
-            boolean sendToChat) throws Exception {
+            boolean sendToChat,
+            String lang) throws Exception {
         LoadedGameData loaded = GameDataLoader.bindPlayerData(staticCatalog, playerData);
         String rosterMd = TacticusKnowledgeGenerator.generateMarkdown(loaded, unlockedOnly);
 
+        String dateStamp = LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE);
         String ext = "txt".equalsIgnoreCase(format) ? "txt" : "md";
         String mimeType = "txt".equals(ext) ? "text/plain; charset=UTF-8" : "text/markdown; charset=UTF-8";
 
         List<Attachment> attachments = new ArrayList<>();
         attachments.add(new Attachment(
-                "tacticus_notebooklm_kb." + ext,
+                "tacticus_notebooklm_kb_" + dateStamp + "." + ext,
                 rosterMd.getBytes(StandardCharsets.UTF_8),
                 mimeType));
 
         if (includeBosses && cachedBossesMarkdown != null && !cachedBossesMarkdown.isBlank()) {
             attachments.add(new Attachment(
-                    "tacticus_bosses_kb." + ext,
+                    "tacticus_bosses_kb_" + dateStamp + "." + ext,
                     cachedBossesMarkdown.getBytes(StandardCharsets.UTF_8),
                     mimeType));
         }
 
         String playerName = loaded.playerDetails() != null ? loaded.playerDetails().name() : "Player";
-        String subject = "Tacticus Knowledge Base — " + playerName;
-        String body = "Ваш актуальный файл базы знаний Warhammer 40,000: Tacticus для Google NotebookLM во вложении.\n\n"
-                + "Профиль: " + playerName + "\n"
-                + "Открыто юнитов: " + loaded.matchedPlayerUnits() + " / " + loaded.heroesById().size() + "\n"
-                + "Режим выгрузки: " + (unlockedOnly ? "только открытые юниты" : "все юниты") + "\n"
-                + "База боссов: " + (includeBosses ? "включена" : "не включена") + "\n";
+        String rosterModeLabel = BotMessages.get(lang, unlockedOnly ? "config.roster.unlocked" : "config.roster.all");
+        String bossesLabel = BotMessages.get(lang, includeBosses ? "config.bosses.yes" : "config.bosses.no");
+
+        String subject = BotMessages.get(lang, "email.subject", dateStamp, playerName);
+        String body = BotMessages.get(
+                lang,
+                "email.body",
+                dateStamp,
+                playerName,
+                loaded.matchedPlayerUnits(),
+                loaded.heroesById().size(),
+                rosterModeLabel,
+                bossesLabel);
 
         emailSender.sendReport(email, subject, body, attachments);
 
@@ -402,60 +506,106 @@ public class TacticusBotHandler implements LongPollingSingleThreadUpdateConsumer
             }
         }
 
-        sendText(chatId,
-                "Готово! Файлы (" + attachments.size() + " шт.) отправлены на " + email
-                        + (sendToChat ? " и продублированы в чат." : ".")
-                        + "\nAPI-ключ удалён из памяти.");
+        activityLogger.logUser(
+                chatId,
+                from,
+                "GENERATE_SUCCESS",
+                "player=" + playerName
+                        + " units=" + loaded.matchedPlayerUnits() + "/" + loaded.heroesById().size()
+                        + " files=" + attachments.size()
+                        + " email=" + email
+                        + " sendChat=" + sendToChat);
+
+        String doneKey = sendToChat ? "delivery.done.with_chat" : "delivery.done";
+        sendText(chatId, BotMessages.get(lang, doneKey, attachments.size(), dateStamp, email));
     }
 
-    private String buildConfigText(UserSession session) {
+    private static String sanitizeForLog(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "";
+        }
+        if (raw.toLowerCase().startsWith("/generate")) {
+            return "/generate <redacted>";
+        }
+        if (!raw.startsWith("/") && !raw.contains(" ") && raw.length() >= 16) {
+            return "<redacted_token>";
+        }
+        return raw.length() > 60 ? raw.substring(0, 60) + "..." : raw;
+    }
+
+    private InlineKeyboardMarkup buildLanguageKeyboard(String currentLang, String callbackPrefix) {
+        boolean isEn = BotMessages.LANG_EN.equals(BotMessages.normalizeLang(currentLang));
+        return InlineKeyboardMarkup.builder()
+                .keyboardRow(new InlineKeyboardRow(
+                        InlineKeyboardButton.builder()
+                                .text((isEn ? "✅ " : "") + "🇬🇧 English")
+                                .callbackData(callbackPrefix + "en")
+                                .build(),
+                        InlineKeyboardButton.builder()
+                                .text((!isEn ? "✅ " : "") + "🇷🇺 Русский")
+                                .callbackData(callbackPrefix + "ru")
+                                .build()))
+                .build();
+    }
+
+    private String buildConfigText(UserSession session, String lang) {
         PlayerDetails details = session.getCachedPlayerData() != null
                 && session.getCachedPlayerData().player() != null
                         ? session.getCachedPlayerData().player().details()
                         : null;
         String playerLine = details != null
                 ? details.name() + " (Power Level " + details.powerLevel() + ")"
-                : "Подтверждён";
+                : BotMessages.get(lang, "config.confirmed_fallback");
 
-        return "Шаг 3/3: настрой параметры и нажми «Сформировать и отправить».\n\n"
-                + "Аккаунт: " + playerLine + "\n"
-                + "Email: " + session.getEmail() + "\n"
-                + "Ростер: " + (session.isUnlockedOnly() ? "Только открытые юниты" : "Все юниты в игре") + "\n"
-                + "Рейдовые боссы: " + (session.isIncludeBosses() ? "Да (2-й файл)" : "Нет") + "\n"
-                + "Формат файлов: ." + session.getFileFormat() + "\n"
-                + "Дублировать в Telegram: " + (session.isSendToChat() ? "Да" : "Нет");
+        String rosterVal = BotMessages.get(lang,
+                session.isUnlockedOnly() ? "config.roster.unlocked" : "config.roster.all");
+        String bossesVal = BotMessages.get(lang, session.isIncludeBosses() ? "config.bosses.yes" : "config.bosses.no");
+        String chatVal = BotMessages.get(lang, session.isSendToChat() ? "config.yes" : "config.no");
+
+        return BotMessages.get(lang, "config.header") + "\n\n"
+                + BotMessages.get(lang, "config.account", playerLine) + "\n"
+                + BotMessages.get(lang, "config.email", session.getEmail()) + "\n"
+                + BotMessages.get(lang, "config.roster", rosterVal) + "\n"
+                + BotMessages.get(lang, "config.bosses", bossesVal) + "\n"
+                + BotMessages.get(lang, "config.format", session.getFileFormat()) + "\n"
+                + BotMessages.get(lang, "config.send_chat", chatVal);
     }
 
-    private InlineKeyboardMarkup buildConfigKeyboard(UserSession session) {
+    private InlineKeyboardMarkup buildConfigKeyboard(UserSession session, String lang) {
         return InlineKeyboardMarkup.builder()
                 .keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder()
                                 .text((session.isUnlockedOnly() ? "✅ " : "🌐 ")
-                                        + (session.isUnlockedOnly() ? "Только открытые" : "Все юниты"))
+                                        + BotMessages.get(lang, session.isUnlockedOnly() ? "btn.unlocked" : "btn.all"))
                                 .callbackData("toggle_unlocked")
                                 .build()))
                 .keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder()
-                                .text((session.isIncludeBosses() ? "✅ " : "❌ ") + "Рейдовые боссы")
+                                .text((session.isIncludeBosses() ? "✅ " : "❌ ") + BotMessages.get(lang, "btn.bosses"))
                                 .callbackData("toggle_bosses")
                                 .build()))
                 .keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder()
-                                .text("Формат: ." + session.getFileFormat())
+                                .text(BotMessages.get(lang, "btn.format", session.getFileFormat()))
                                 .callbackData("toggle_format")
                                 .build(),
                         InlineKeyboardButton.builder()
-                                .text((session.isSendToChat() ? "✅ " : "❌ ") + "В чат")
+                                .text((session.isSendToChat() ? "✅ " : "❌ ") + BotMessages.get(lang, "btn.send_chat"))
                                 .callbackData("toggle_chat")
                                 .build()))
                 .keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder()
-                                .text("🚀 Сформировать и отправить")
+                                .text("🌐 " + BotMessages.get(lang, "btn.lang"))
+                                .callbackData("toggle_lang")
+                                .build()))
+                .keyboardRow(new InlineKeyboardRow(
+                        InlineKeyboardButton.builder()
+                                .text(BotMessages.get(lang, "btn.run"))
                                 .callbackData("run")
                                 .build()))
                 .keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder()
-                                .text("❌ Отмена")
+                                .text(BotMessages.get(lang, "btn.cancel"))
                                 .callbackData("cancel")
                                 .build()))
                 .build();

@@ -25,19 +25,25 @@ public class TacticusTelegramBotApp {
 
         EmailSenderService emailSender = new EmailSenderService(config);
         Path emailsStorePath = paths.dataDir().resolve("bot_emails.properties");
+        Path langsStorePath = paths.dataDir().resolve("bot_langs.properties");
+        Path activityLogPath = paths.dataDir().resolve("activity.log");
+        ActivityLogger activityLogger = new ActivityLogger(activityLogPath);
         TelegramClient telegramClient = new OkHttpTelegramClient(config.botToken());
 
         CountDownLatch shutdownLatch = new CountDownLatch(1);
         Runtime.getRuntime().addShutdownHook(new Thread(shutdownLatch::countDown, "bot-shutdown-hook"));
 
-        try (SessionStore sessionStore = new SessionStore(emailsStorePath, config.sessionTtlMinutes());
+        try (SessionStore sessionStore = new SessionStore(emailsStorePath, langsStorePath, config.sessionTtlMinutes());
                 TacticusBotHandler handler = new TacticusBotHandler(
-                        telegramClient, config, staticCatalog, cachedBossesMarkdown, emailSender, sessionStore);
+                        telegramClient, config, staticCatalog, cachedBossesMarkdown, emailSender, sessionStore,
+                        activityLogger);
                 TelegramBotsLongPollingApplication botsApplication = new TelegramBotsLongPollingApplication()) {
 
             botsApplication.registerBot(config.botToken(), handler);
+            activityLogger.logSystem("BOT_STARTED", "openAccess=" + config.allowedChatIds().isEmpty());
             System.out.println("Tacticus Telegram Bot started. Press Ctrl+C to stop.");
             shutdownLatch.await();
+            activityLogger.logSystem("BOT_STOPPED", "");
         }
     }
 }

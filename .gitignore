@@ -4,6 +4,7 @@ data/api_key.txt
 **/api_key.txt
 bot.properties
 data/bot_emails.properties
+data/bot_langs.properties
 
 # Personal account data (downloaded via Tacticus API)
 data/my_player_data.json
@@ -22,6 +23,7 @@ tacticus_bosses_kb.md
 # Maven build outputs
 target/
 *.class
+dependency-reduced-pom.xml
 
 # Log files
 *.log

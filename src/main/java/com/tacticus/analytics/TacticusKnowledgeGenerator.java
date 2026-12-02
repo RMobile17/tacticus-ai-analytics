@@ -28,6 +28,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
 
 public class TacticusKnowledgeGenerator {
 
@@ -77,7 +79,9 @@ public class TacticusKnowledgeGenerator {
         }
 
         final StringBuilder md = new StringBuilder();
+        String generatedDate = LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE);
         md.append("# Warhammer 40,000: Tacticus Knowledge Base\n\n");
+        md.append("- **Generated Date:** ").append(generatedDate).append("\n\n");
         if (unlockedOnly) {
             md.append(
                     "This document contains structured information strictly about the player's **UNLOCKED** characters and Machines of War, combat stats, weapons, abilities, traits, and factions.\n\n");
